@@ -4,7 +4,8 @@ WebRTC: one connection per Skapi object, one group at a time, private messages t
 presence notices, keep-alive, planned renewal before the server's 2 hour cut, and reconnects.
 
 The callback runs on a background thread with dicts shaped as in skapi-js:
-{"type", "message", "sender", "sender_cid", "sender_rid", "code"} for messages and notices, and
+{"type", "message", "sender", "sender_type", "sender_cid", "sender_rid", "code"} for messages and notices
+(sender_type: "owner", "admin" or "user", set by the server; None on notices), and
 {"type", "message"} for connection events (success, close, error, reconnect).
 """
 
@@ -262,7 +263,9 @@ class _Realtime:
                 break
         if kind in (None, "rtc", "ice"):
             return
+        # sender_type: "owner" | "admin" | "user", set by the server from the sender's verified token
         msg = {"type": kind, "message": payload, "sender": data.get("#user_id") or None,
+               "sender_type": data.get("#sender_type") or None,
                "sender_cid": f"cid:{data['#scid']}" if data.get("#scid") else None,
                "sender_rid": data.get("#srid") or None, "code": data.get("#code") or None}
         if kind == "notice":
