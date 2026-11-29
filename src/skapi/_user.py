@@ -199,19 +199,34 @@ class UserMixin:
 
     # ---- sign-in ------------------------------------------------------------------------------
 
-    def _authenticate(self, name: str, password: str, raw: bool = False, is_openid: bool = False) -> Dict[str, Any]:
+    def _authenticate(self, name: str, password: Optional[str], raw: bool = False, is_openid: bool = False,
+                      proof: Optional[str] = None) -> Dict[str, Any]:
+        """
+        proof: an OpenID sign-in by proof (openid-logger's openid_auth answer). `name` is then the
+        full Cognito username, `password` is None, and Cognito CUSTOM_AUTH is used instead of SRP.
+        There is no password, so the encryption keyring is not touched (open_id_login() takes the
+        password path when encryption is on).
+        """
         self._request_signup_confirmation = None
         self._disabled_account = None
         self._pending_mfa = None
         pool = self._user_pool()
         username = name if raw else self._cognito_name(name)
+        openid_refused = "The OpenID sign-in could not be completed. Please try again."
         try:
-            srp_username, session = pool.authenticate(username, password)
+            if proof is not None:
+                srp_username, session = pool.authenticate_custom(username, proof)
+            else:
+                srp_username, session = pool.authenticate(username, password)
             self._adopt_session(srp_username, session)
             self._disabled_account = None
-            self._enc_after_login(password)
+            if proof is None:
+                self._enc_after_login(password)
             return self.user
         except Challenge as ch:
+            if proof is not None and ch.name not in ("SOFTWARE_TOKEN_MFA", "SELECT_MFA_TYPE", "SMS_MFA", "MFA_SETUP"):
+                # accounts that still need a password set are given the password path by the server
+                raise SkapiError(openid_refused, "INVALID_REQUEST") from None
             return self._handle_challenge(ch, username, password)
         except CognitoError as err:
             code, message = err.code, err.message or ""
@@ -219,10 +234,15 @@ class UserMixin:
                 if "User is disabled." in message:
                     self._disabled_account = username
                     raise SkapiError("This account is disabled.", "USER_IS_DISABLED", err) from None
+                if proof is not None:
+                    # a refused or expired proof: there is no password, the app can only start again
+                    raise SkapiError(openid_refused, "INVALID_REQUEST", err) from None
                 if is_openid:
                     raise SkapiError("The account already exists.", "ACCOUNT_EXISTS", err) from None
                 raise SkapiError("Incorrect username or password.", "INCORRECT_USERNAME_OR_PASSWORD", err) from None
             if code == "UserNotFoundException":
+                if proof is not None:
+                    raise SkapiError(openid_refused, "INVALID_REQUEST", err) from None
                 raise SkapiError("Incorrect username or password.", "INCORRECT_USERNAME_OR_PASSWORD", err) from None
             if code == "UserNotConfirmedException":
                 self._request_signup_confirmation = username
@@ -657,7 +677,27 @@ class UserMixin:
     # ---- OpenID and anonymous -------------------------------------------------------------------
 
     def open_id_login(self, token: str, id: str, merge: Any = None, template: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-        """Signs in with a token from your OpenID provider, through the OpenID logger set up as `id`."""
+        """
+        Signs in with a token from your OpenID provider, through the OpenID logger set up as `id`.
+        No password reaches the app: the server checks the provider's token and the account and
+        answers with a short-lived sign-in proof (valid 5 minutes, one account); the SDK answers
+        Cognito's custom auth challenge with it and Cognito issues the tokens to the app.
+        merge (True, or a list of attribute names to copy) merges into the existing account: it
+        replaces that account's password and signs the account out on every device. When the
+        account's e-mail is not the e-mail the OpenID provider shares, the account's e-mail stops
+        counting as verified (the user can verify it again once signed in). After a merge the user
+        can give the account a password of their own with a password reset.
+        An OpenID user can also set a password of their own with a password reset (forgot_password(),
+        then reset_password(); the code goes to the account's verified e-mail) and keep using OpenID
+        sign-in. SDK 2.7.0 and older cannot sign in with OpenID on such an account.
+        With record encryption on, the previous password sign-in is kept (the encryption keys are
+        tied to that password). An account with an authenticator app also keeps it: raises
+        'MFA_REQUIRED' as login() does, then call verify_mfa(code). An account with both a password
+        of its own and an authenticator app raises 'INVALID_REQUEST': sign in with the password.
+        Raises SkapiError code 'ACCOUNT_EXISTS' ("The account already exists.") when the account
+        exists and merge was not given: ask the user, then call again with merge. A refused or
+        expired proof raises 'INVALID_REQUEST': start the OpenID sign-in again.
+        """
         self._ensure_connection()
         body: Dict[str, Any] = {"token": _string("token")(token), "id": _string("id")(id)}
         if merge is not None:
@@ -676,7 +716,17 @@ class UserMixin:
                 if not isinstance(template["welcome"], str) or not template["welcome"]:
                     raise _p('"template.welcome" should be a non-empty <string> (template message_id).')
                 body["template_welcome"] = template["welcome"]
+        if self._enc is None:
+            # sign in by proof (Cognito custom auth): no password reaches this SDK. Not with encryption
+            # on: an OpenID user's keyring is wrapped under the password only the old answer carries.
+            body["custom_auth"] = True
         reply = self._call("openid-logger", body)
+        openid_auth = reply.get("openid_auth") if isinstance(reply, dict) else None
+        if isinstance(openid_auth, dict) and openid_auth.get("username") and openid_auth.get("proof"):
+            # the proof lives 5 minutes: used right away, never stored
+            profile = self._authenticate(str(openid_auth["username"]), None, raw=True, is_openid=True, proof=str(openid_auth["proof"]))
+            return {"userProfile": profile, "openid": reply.get("openid")}
+        # an older server, or the server chose the password path
         logger = str(reply.get("logger", "")).split("#")
         profile = self._authenticate(f"{self.service}-{logger[0]}", logger[1] if len(logger) > 1 else "", raw=True, is_openid=True)
         return {"userProfile": profile, "openid": reply.get("openid")}

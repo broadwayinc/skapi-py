@@ -321,6 +321,31 @@ class UserPool:
         })
         return srp_username, self._finish(srp_username, answer)
 
+    def authenticate_custom(self, username: str, proof: str):
+        """
+        CUSTOM_AUTH sign-in for an OpenID account (skapi 2.8.0): openid-logger answers with the full
+        Cognito username and a short-lived proof instead of a password. The pool asks one
+        CUSTOM_CHALLENGE (type 'skapi_openid_proof'), answered once with the proof. Returns
+        (username, Session) like authenticate(), or raises Challenge (SOFTWARE_TOKEN_MFA, or a
+        challenge this sign-in does not answer) and CognitoError for a refusal. The proof is never kept.
+        """
+        data = self.client.request("InitiateAuth", {
+            "AuthFlow": "CUSTOM_AUTH",
+            "ClientId": self.client_id,
+            "AuthParameters": {"USERNAME": username},
+        })
+        params = data.get("ChallengeParameters") or {}
+        if data.get("ChallengeName") != "CUSTOM_CHALLENGE" or params.get("type", "skapi_openid_proof") != "skapi_openid_proof":
+            # tokens straight away, or a challenge that is not the proof's: never answered with the proof
+            return username, self._finish(username, data)
+        answer = self.client.request("RespondToAuthChallenge", {
+            "ChallengeName": "CUSTOM_CHALLENGE",
+            "ClientId": self.client_id,
+            "Session": data.get("Session"),
+            "ChallengeResponses": {"USERNAME": username, "ANSWER": proof},
+        })
+        return username, self._finish(username, answer)
+
     def _finish(self, username: str, answer: Dict[str, Any]) -> Session:
         name = answer.get("ChallengeName")
         if name == "DEVICE_SRP_AUTH":
