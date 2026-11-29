@@ -337,14 +337,34 @@ class Skapi(EncryptionMixin, DatabaseMixin, UserMixin, SocialMixin, ForwardMixin
         self._fresh_id_token()
         return self._session.access_token.jwt_token
 
+    def _send_signed(self, send: Callable[[str], Any]) -> Any:
+        """
+        send(id_token) with a fresh ID token. The server answers TOKEN_OUTDATED when the user's access
+        changed after the token was issued (an admin lowered their access group): the token still
+        claims the old one. The token is then refreshed, which brings the present access group, and
+        send goes once more with the new token (as skapi-js requestCore). A refresh that fails raises
+        as any token refresh does; a second refusal is raised as it is.
+        """
+        token = self._fresh_id_token()
+        try:
+            return send(token)
+        except SkapiError as err:
+            if err.code != "TOKEN_OUTDATED" or not self._session:
+                raise
+        self._refresh_session()  # forced, even when the token is not near its end
+        return send(self._fresh_id_token())
+
     def _call(self, path: str, data: Any = None, *, auth: bool = False, method: str = "POST",
               fetch_options: Optional[dict] = None, ignore_service: bool = False,
               keep_paging: Optional[Callable[[], bool]] = None) -> Any:
         self._ensure_connection()
-        token = self._fresh_id_token() if auth else None
-        return self._requester.request(path, data, auth=auth, method=method, token=token,
-                                       fetch_options=fetch_options, ignore_service=ignore_service,
-                                       keep_paging=keep_paging)
+
+        def send(token: Optional[str]) -> Any:
+            return self._requester.request(path, data, auth=auth, method=method, token=token,
+                                           fetch_options=fetch_options, ignore_service=ignore_service,
+                                           keep_paging=keep_paging)
+
+        return self._send_signed(send) if auth else send(None)
 
     @property
     def user(self) -> Optional[Dict[str, Any]]:

@@ -871,8 +871,11 @@ class UserMixin:
             raise _p("Signed-in consumption is POST only.")
         route = "tpa" if auth else ("tg" if method == "GET" else "tp")
         url = f"https://{self.service[:4]}.skapi.dev/{route}/{self.service}/{ticket_id}"
-        token = self._fresh_id_token() if auth else None
-        reply = self._requester.request(url, data or {}, method=method, token=token, ignore_service=True)
+        def send(token: Optional[str]) -> Any:
+            return self._requester.request(url, data or {}, method=method, token=token, ignore_service=True)
+
+        # signed in: a TOKEN_OUTDATED answer refreshes the token and sends once more (_send_signed)
+        reply = self._send_signed(send) if auth else send(None)
         if isinstance(reply, dict) and "stage" in reply:
             raise SkapiError(reply.get("message") or "Ticket failed.", reply.get("code") or "ERROR", reply)
         if isinstance(reply, dict) and isinstance(reply.get("tkid"), str):

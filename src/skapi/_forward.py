@@ -417,9 +417,12 @@ class ForwardMixin:
         if secret_named and not has_secret:
             body.pop("secretName", None)
 
-        token = self._fresh_id_token() if signed_in else None
-        extra = {"X-Access-Token": self._session.access_token.jwt_token} if signed_in else None
-        res = self._requester.request("csr", body, auth=signed_in, token=token, extra_headers=extra)
+        def send(token: Optional[str]) -> Any:
+            extra = {"X-Access-Token": self._session.access_token.jwt_token} if token else None
+            return self._requester.request("csr", body, auth=signed_in, token=token, extra_headers=extra)
+
+        # signed in: a TOKEN_OUTDATED answer refreshes the token and sends once more (_send_signed)
+        res = self._send_signed(send) if signed_in else send(None)
 
         service = params.get("service") or self.service
         if _is_envelope(res) and res.get("status") in ("running", "pending"):
