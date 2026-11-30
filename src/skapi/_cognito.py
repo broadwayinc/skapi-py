@@ -294,6 +294,25 @@ class UserPool:
         SRP sign-in. Returns (username_for_srp, Session) on success, or raises Challenge for a next
         step (NEW_PASSWORD_REQUIRED, SOFTWARE_TOKEN_MFA, ...) and CognitoError for a refusal.
         """
+        srp_username, answer = self._srp_password_verifier(username, password)
+        return srp_username, self._finish(srp_username, answer)
+
+    def verify_password(self, username: str, password: str) -> None:
+        """
+        Checks that `password` is the account's current password with the same SRP exchange as
+        authenticate(). Nothing is stored or returned: the tokens of a successful check are dropped,
+        and the signed-in session is left as it is. Returns when the password is correct (tokens, or
+        a next step that only follows a correct password); raises CognitoError for a refusal
+        (NotAuthorizedException for a wrong password), or for an answer it cannot read as either.
+        """
+        _, answer = self._srp_password_verifier(username, password)
+        if answer.get("AuthenticationResult") or answer.get("ChallengeName") in (
+                "SOFTWARE_TOKEN_MFA", "SMS_MFA", "SELECT_MFA_TYPE", "MFA_SETUP", "NEW_PASSWORD_REQUIRED"):
+            return
+        raise CognitoError(f"The password could not be checked: unexpected sign-in step {answer.get('ChallengeName')}.", "UnexpectedChallenge")
+
+    def _srp_password_verifier(self, username: str, password: str):
+        """InitiateAuth USER_SRP_AUTH, then the PASSWORD_VERIFIER answer. Returns (username_for_srp, the raw answer)."""
         helper = SrpHelper(self.pool_name)
         data = self.client.request("InitiateAuth", {
             "AuthFlow": "USER_SRP_AUTH",
@@ -319,7 +338,7 @@ class UserPool:
             "Session": data.get("Session"),
             "ClientMetadata": {},
         })
-        return srp_username, self._finish(srp_username, answer)
+        return srp_username, answer
 
     def authenticate_custom(self, username: str, proof: str):
         """

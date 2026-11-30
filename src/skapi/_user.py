@@ -197,6 +197,27 @@ class UserMixin:
         if not self._signed_in():
             raise SkapiError("User login is required.", "INVALID_REQUEST")
 
+    def _verify_current_password(self, password: str) -> None:
+        """
+        Raises unless `password` is the signed-in account's current password: an SRP check for the
+        account's own username. The session is left as it is and the check's tokens are dropped.
+        A session open_id_login() signed in with the password the server handed the SDK is not
+        checked: the app never saw that password, so it cannot give it here.
+        """
+        username = self._cognito_username
+        if not username or self._openid_password_user == username:
+            return
+        try:
+            self._user_pool().verify_password(username, password)
+        except CognitoError as err:
+            if err.code == "NotAuthorizedException" and "User is disabled." not in (err.message or ""):
+                raise SkapiError("The password is not this account's current password.", "INCORRECT_USERNAME_OR_PASSWORD", err) from None
+            if err.code in ("TooManyRequestsException", "LimitExceededException"):
+                raise SkapiError("Too many attempts. Please try again later.", "REQUEST_EXCEED", err) from None
+            if err.code == "NetworkError":
+                raise SkapiError(err.message or "Network error", "NETWORK_ERROR", err) from None
+            raise _parsed_cognito_error(err) from None
+
     # ---- sign-in ------------------------------------------------------------------------------
 
     def _authenticate(self, name: str, password: Optional[str], raw: bool = False, is_openid: bool = False,
@@ -219,6 +240,7 @@ class UserMixin:
             else:
                 srp_username, session = pool.authenticate(username, password)
             self._adopt_session(srp_username, session)
+            self._openid_password_user = srp_username if is_openid and proof is None else None
             self._disabled_account = None
             if proof is None:
                 self._enc_after_login(password)
@@ -227,7 +249,7 @@ class UserMixin:
             if proof is not None and ch.name not in ("SOFTWARE_TOKEN_MFA", "SELECT_MFA_TYPE", "SMS_MFA", "MFA_SETUP"):
                 # accounts that still need a password set are given the password path by the server
                 raise SkapiError(openid_refused, "INVALID_REQUEST") from None
-            return self._handle_challenge(ch, username, password)
+            return self._handle_challenge(ch, username, password, is_openid and proof is None)
         except CognitoError as err:
             code, message = err.code, err.message or ""
             if code == "NotAuthorizedException":
@@ -256,7 +278,8 @@ class UserMixin:
                 self._request_signup_confirmation = username
             raise parsed from None
 
-    def _handle_challenge(self, ch: Challenge, username: str, password: str) -> Dict[str, Any]:
+    def _handle_challenge(self, ch: Challenge, username: str, password: str, openid_password: bool = False) -> Dict[str, Any]:
+        """openid_password: the password is the one open_id_login() was handed by the server."""
         pool = self._user_pool()
         srp_username = ch.parameters.get("USER_ID_FOR_SRP") or username
         if ch.name == "NEW_PASSWORD_REQUIRED":
@@ -273,20 +296,21 @@ class UserMixin:
                 try:
                     session = pool.complete_new_password(srp_username, password, ch.session)
                 except Challenge as nxt:
-                    return self._handle_challenge(nxt, username, password)
+                    return self._handle_challenge(nxt, username, password, openid_password)
                 except CognitoError as err:
                     raise SkapiError(err.message or "Failed to authenticate user.", err.code, err) from None
                 self._adopt_session(srp_username, session)
+                self._openid_password_user = srp_username if openid_password else None
                 self._enc_after_login(password)
                 return self.user
             raise SkapiError("User's signup confirmation is required.", "SIGNUP_CONFIRMATION_NEEDED")
         if ch.name == "SOFTWARE_TOKEN_MFA":
             # the password stays in memory only until verify_mfa, to open the encryption keyring
-            self._pending_mfa = {"username": srp_username, "session": ch.session, "password": password}
+            self._pending_mfa = {"username": srp_username, "session": ch.session, "password": password, "openid_password": openid_password}
             raise SkapiError("A code from the authenticator app is required to sign in. Call verify_mfa() with the code.", "MFA_REQUIRED")
         if ch.name == "SELECT_MFA_TYPE":
             nxt = pool.select_mfa_type(srp_username, "SOFTWARE_TOKEN_MFA", ch.session)
-            return self._handle_challenge(nxt, username, password)
+            return self._handle_challenge(nxt, username, password, openid_password)
         if ch.name == "SMS_MFA":
             raise SkapiError("Sign-in codes by SMS are not supported.", "INVALID_REQUEST")
         if ch.name == "MFA_SETUP":
@@ -347,6 +371,7 @@ class UserMixin:
             raise _parsed_cognito_error(err) from None
         self._pending_mfa = None
         self._adopt_session(pending["username"], session)
+        self._openid_password_user = pending["username"] if pending.get("openid_password") else None
         self._disabled_account = None
         self._enc_after_login(pending.get("password"))
         return self.user
@@ -403,6 +428,7 @@ class UserMixin:
         session = Session(id_token, access_token, refresh_token)
         username = payload.get("cognito:username")
         self._adopt_session(username, session)
+        self._openid_password_user = None
         self._user_pool().cache_tokens(username, session)
         return self.user
 
@@ -597,7 +623,7 @@ class UserMixin:
                 raise SkapiError("Too many attempts. Please try again later.", "REQUEST_EXCEED", err) from None
             raise _parsed_cognito_error(err) from None
         if rewrapped is not None:
-            self._enc_prune_wraps()
+            self._enc_prune_wraps(rewrapped["drop"])
         return "SUCCESS: Password has been changed."
 
     def forgot_password(self, email: str, template: Optional[Dict[str, str]] = None) -> str:

@@ -71,6 +71,9 @@ class Skapi(EncryptionMixin, DatabaseMixin, UserMixin, SocialMixin, ForwardMixin
         self._pool: Optional[UserPool] = None
         self._session = None
         self._cognito_username: Optional[str] = None
+        # the Cognito username open_id_login() signed in with the password the server handed the SDK
+        # (the app never saw it), or None for any other sign-in
+        self._openid_password_user: Optional[str] = None
         self._user: Optional[Dict[str, Any]] = None
         self._restored = False
         self._lock = threading.RLock()
@@ -209,6 +212,7 @@ class Skapi(EncryptionMixin, DatabaseMixin, UserMixin, SocialMixin, ForwardMixin
         with self._session_lock:
             self._session = None
             self._cognito_username = None
+            self._openid_password_user = None
             self._user = None
             self._sign_outs += 1  # a refresh still running from before this point is not adopted
             self._restore_refreshed_token = None

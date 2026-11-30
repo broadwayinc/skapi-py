@@ -422,6 +422,28 @@ class EncryptionMixin:
                 continue
         return None
 
+    @staticmethod
+    def _wrap_key(w: Any) -> Any:
+        """A wrap's identity: its id, or its ciphertext for a wrap written without one."""
+        return (w.get("id") or w.get("ct")) if isinstance(w, dict) else None
+
+    def _write_keyring(self, record_id: str, add: Any = (), drop: Any = ()) -> Dict[str, Any]:
+        """
+        Writes this writer's own change to the keyring: adds the wraps in `add` and removes the wraps
+        whose identity is in `drop`. The keyring is read again right before the write and the change
+        is applied to that copy, so wraps another device added since this writer's read are kept and
+        a wrap this writer removes never comes back. The record API has no conditional write.
+        """
+        res = self.get_records({"record_id": record_id}, {"limit": 1})
+        if not res.get("list"):
+            raise _err("The encryption keyring could not be read, so it was not changed.", "ENCRYPTION_KEYRING_CORRUPT")
+        data = dict(res["list"][0]["data"])
+        gone = (set(drop) | {self._wrap_key(w) for w in add}) - {None}
+        data["wraps"] = [w for w in data.get("wraps", []) if self._wrap_key(w) not in gone] + list(add)
+        data["updated"] = int(time.time() * 1000)
+        self.post_record(data, {"record_id": record_id})
+        return data
+
     def _adopt_keyring(self, keyring: Dict[str, Any], mk: bytes, uid: str) -> None:
         s, data = self._enc, keyring["data"]
         pkcs8 = open_(mk, b64u_dec(data["ik"]["iv"]), b64u_dec(data["ik"]["ct"]), utf8(self._e_s("ik", uid)))
@@ -536,9 +558,6 @@ class EncryptionMixin:
         if s is None or not self._user:
             return
         _lib()
-        if self._user.get("is_openid"):
-            s.status, s.reason = "locked", "OPENID_UNSUPPORTED"
-            return
         uid = self._me()
         keyring = self._find_keyring(uid)
         if keyring:
@@ -578,24 +597,19 @@ class EncryptionMixin:
         mk = self._open_with_password(keyring["data"], current, uid)
         if mk is None:
             raise _err("Incorrect current password: the encryption keyring was not re-wrapped.", "ENCRYPTION_BAD_PASSWORD")
-        data = dict(keyring["data"])
-        data["wraps"] = list(data.get("wraps", [])) + [self._password_wrap(mk, new, uid)]
-        data["updated"] = int(time.time() * 1000)
-        self.post_record(data, {"record_id": s.keyring_record_id})
-        return data
+        # the password wraps read here are the current password's: _enc_prune_wraps drops exactly
+        # these once the password has changed, and keeps any another device adds meanwhile
+        old = [self._wrap_key(w) for w in keyring["data"].get("wraps", []) if isinstance(w, dict) and w.get("p") == "password"]
+        data = self._write_keyring(s.keyring_record_id, add=[self._password_wrap(mk, new, uid)])
+        return {"data": data, "drop": old}
 
-    def _enc_prune_wraps(self) -> None:
+    def _enc_prune_wraps(self, drop: List[Any]) -> None:
         s = self._enc
         if s is None or s.status != "unlocked":
             return
         try:
-            keyring = self.get_records({"record_id": s.keyring_record_id}, {"limit": 1})["list"][0]
-            data = dict(keyring["data"])
-            pw = sorted((w for w in data.get("wraps", []) if w.get("p") == "password"), key=lambda w: w.get("created", 0), reverse=True)
-            if len(pw) > 1:
-                data["wraps"] = [pw[0]] + [w for w in data["wraps"] if w.get("p") != "password"]
-                data["updated"] = int(time.time() * 1000)
-                self.post_record(data, {"record_id": s.keyring_record_id})
+            if drop:
+                self._write_keyring(s.keyring_record_id, drop=drop)
         except Exception as err:
             warnings.warn(f"skapi encryption: old password wrap not pruned: {err}", RuntimeWarning, stacklevel=2)
 
@@ -1315,17 +1329,24 @@ class EncryptionMixin:
                 continue
         if mk is None:
             raise _err("That encryption recovery code did not open the keyring. Check it against the copy you saved when encryption was set up.", "ENCRYPTION_BAD_RECOVERY_CODE")
+        if password:
+            # the old password wraps are deleted below: a mistyped password would leave the keyring
+            # openable by the new recovery code only, so it must be the account's current password
+            self._verify_current_password(password)
         self._adopt_keyring(keyring, mk, uid)
-        wraps = list(data.get("wraps", []))
+        wraps = [w for w in data.get("wraps", []) if isinstance(w, dict)]
+        add: List[Dict[str, Any]] = []
+        drop: List[Any] = []
         repaired, new_code = False, None
         if password:
-            wraps = [w for w in wraps if w.get("p") != "password"] + [self._password_wrap(mk, password, uid)]
+            drop += [self._wrap_key(w) for w in wraps if w.get("p") == "password"]
+            add.append(self._password_wrap(mk, password, uid))
             repaired = True
         if s.cfg["recovery"] == "code":
             w, new_code = self._recovery_wrap(mk, uid)
-            wraps = [x for x in wraps if x.get("p") != "recovery"] + [w]
-        data["wraps"], data["updated"] = wraps, int(time.time() * 1000)
-        self.post_record(data, {"record_id": keyring["record_id"]})
+            drop += [self._wrap_key(x) for x in wraps if x.get("p") == "recovery"]
+            add.append(w)
+        self._write_keyring(keyring["record_id"], add=add, drop=drop)
         return {"status": "unlocked", "repaired": repaired, "encryptionRecoveryCode": new_code}
 
     def regenerate_encryption_recovery_code(self) -> Dict[str, str]:
@@ -1345,9 +1366,7 @@ class EncryptionMixin:
                        "Use unlock_encryption_with_recovery_code() with the existing code, which issues a replacement.", "ENCRYPTION_KEYRING_CORRUPT")
         mk = open_(s.mk, b64u_dec(data["self"]["iv"]), b64u_dec(data["self"]["ct"]), utf8(self._e_s("self", s.user_id)))
         w, code = self._recovery_wrap(mk, s.user_id)
-        data["wraps"] = [x for x in data.get("wraps", []) if x.get("p") != "recovery"] + [w]
-        data["updated"] = int(time.time() * 1000)
-        self.post_record(data, {"record_id": s.keyring_record_id})
+        self._write_keyring(s.keyring_record_id, add=[w], drop=[self._wrap_key(x) for x in data.get("wraps", []) if isinstance(x, dict) and x.get("p") == "recovery"])
         return {"encryptionRecoveryCode": code}
 
     def pin_peer_key(self, user_id: str, fingerprint_: str) -> None:
