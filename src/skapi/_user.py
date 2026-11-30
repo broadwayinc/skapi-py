@@ -746,7 +746,15 @@ class UserMixin:
             # sign in by proof (Cognito custom auth): no password reaches this SDK. Not with encryption
             # on: an OpenID user's keyring is wrapped under the password only the old answer carries.
             body["custom_auth"] = True
-        reply = self._call("openid-logger", body)
+        try:
+            reply = self._call("openid-logger", body)
+        except SkapiError as err:
+            # an older server refuses the custom_auth key: send once more without it (password path)
+            msg = str(err.message or "").lower()
+            if "custom_auth" not in body or err.code != "INVALID_REQUEST" or "custom_auth" not in msg or "invalid" not in msg:
+                raise
+            body.pop("custom_auth")
+            reply = self._call("openid-logger", body)
         openid_auth = reply.get("openid_auth") if isinstance(reply, dict) else None
         if isinstance(openid_auth, dict) and openid_auth.get("username") and openid_auth.get("proof"):
             # the proof lives 5 minutes: used right away, never stored
