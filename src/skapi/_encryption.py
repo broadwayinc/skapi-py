@@ -578,6 +578,30 @@ class EncryptionMixin:
         except Exception as err:
             warnings.warn(f"skapi encryption could not be unlocked at login: {err}", RuntimeWarning, stacklevel=3)
 
+    def _openid_session_password(self) -> Optional[str]:
+        """The password open_id_login() was handed by the server (older sign-in path, encryption on),
+        while that sign-in is still the session; None for any other session."""
+        d = getattr(self, "_openid_password", None)
+        username = getattr(self, "_cognito_username", None)
+        if d and username and getattr(self, "_openid_password_user", None) == username:
+            return d
+        return None
+
+    def _openid_wrap(self, data: Dict[str, Any], mk: bytes, uid: str, typed: Optional[str] = None) -> Tuple[List[Dict[str, Any]], set]:
+        """
+        In a session open_id_login() signed in with the password the server handed the SDK: the
+        password wrap to add under that password, so the next OpenID sign-in on any device opens the
+        keyring without the recovery code, and the identities of the wraps already under it (then
+        nothing is added, and those wraps must not be dropped). ([], set()) for any other session.
+        """
+        d = self._openid_session_password()
+        if not d or d == typed:
+            return [], set()
+        have = {self._wrap_key(w) for w in data.get("wraps", [])
+                if isinstance(w, dict) and w.get("p") == "password" and self._open_with_password({"wraps": [w]}, d, uid) is not None}
+        have.discard(None)
+        return ([] if have else [self._password_wrap(mk, d, uid)]), have
+
     def _enc_clear(self) -> None:
         if self._enc is not None:
             self._enc.clear()
@@ -1266,6 +1290,13 @@ class EncryptionMixin:
         return isinstance(value, dict) and value.get(WITHHELD) is True
 
     def unlock_encryption(self, password: str) -> Dict[str, str]:
+        """
+        Opens the encryption keyring with a password, for a session restored from storage or one
+        whose keyring is wrapped under another password. In a session open_id_login() started that
+        is locked because the account was a password account before it was merged with OpenID, the
+        account's old password opens it here, and the keyring is also wrapped for OpenID sign-in, so
+        later OpenID sign-ins on any device open it without asking.
+        """
         if self._enc is None:
             raise _err("Encryption is not enabled for this instance.", "INVALID_REQUEST")
         if not self._signed_in():
@@ -1273,8 +1304,18 @@ class EncryptionMixin:
         if not password:
             raise _err('"password" is required.', "INVALID_PARAMETER")
         self._ensure_keyring(password, create=False)  # opens an existing keyring only
-        if self._enc.status != "unlocked":
-            raise _err(f"Encryption could not be unlocked: {self._enc.reason}", "ENCRYPTION_LOCKED")
+        s = self._enc
+        if s.status != "unlocked":
+            raise _err(f"Encryption could not be unlocked: {s.reason}", "ENCRYPTION_LOCKED")
+        if self._openid_session_password() and s.mk and s.keyring_record_id:
+            # an OpenID session opened with the old password: the next OpenID sign-in opens it too
+            try:
+                res = self.get_records({"record_id": s.keyring_record_id}, {"limit": 1})
+                add = self._openid_wrap(res["list"][0]["data"], s.mk, s.user_id, password)[0] if res.get("list") else []
+                if add:
+                    self._write_keyring(s.keyring_record_id, add=add)
+            except Exception as err:  # best effort: it never fails the unlock
+                warnings.warn(f"skapi encryption: the keyring was not wrapped for the next OpenID sign-in: {err}", RuntimeWarning, stacklevel=2)
         return {"status": "unlocked"}
 
     def lock_encryption(self) -> Dict[str, str]:
@@ -1306,6 +1347,22 @@ class EncryptionMixin:
                                          "Call regenerate_encryption_recovery_code() to get a new one."}
 
     def unlock_encryption_with_recovery_code(self, code: str, password: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Opens the encryption keyring with the encryption recovery code and, when recovery codes are
+        on (recovery="code"), issues a new code (returned as "encryptionRecoveryCode"; the used code
+        stops working; None otherwise). With `password` (the
+        account's current password, checked first) the keyring is also wrapped under it and the old
+        password wraps are removed ("repaired": True): use it after a password reset.
+        An OpenID user is asked for the code when the keyring is wrapped under something the OpenID
+        sign-in does not have:
+          - a password account merged with OpenID: the keyring is under the old password
+            (unlock_encryption(old password) also works);
+          - the OpenID logger was set up again, or the server's key changed: the keyring is under an
+            older sign-in secret no app ever saw, so the code is the only way back.
+        In a session open_id_login() started, the unlock also wraps the keyring for OpenID sign-in,
+        so the code is needed once: later OpenID sign-ins on any device open the keyring by
+        themselves. `password` is not checked in such a session (the app never had the password).
+        """
         s = self._enc
         if s is None:
             raise _err("Encryption is not enabled for this instance.", "INVALID_REQUEST")
@@ -1346,6 +1403,11 @@ class EncryptionMixin:
             w, new_code = self._recovery_wrap(mk, uid)
             drop += [self._wrap_key(x) for x in wraps if x.get("p") == "recovery"]
             add.append(w)
+        # an OpenID session: also wrap under the password the server handed the SDK, so the next
+        # OpenID sign-in opens the keyring without the code
+        openid_add, openid_keep = self._openid_wrap(data, mk, uid, password)
+        add += openid_add
+        drop = [k for k in drop if k not in openid_keep]
         self._write_keyring(keyring["record_id"], add=add, drop=drop)
         return {"status": "unlocked", "repaired": repaired, "encryptionRecoveryCode": new_code}
 

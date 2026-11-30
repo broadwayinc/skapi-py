@@ -241,6 +241,7 @@ class UserMixin:
                 srp_username, session = pool.authenticate(username, password)
             self._adopt_session(srp_username, session)
             self._openid_password_user = srp_username if is_openid and proof is None else None
+            self._openid_password = password if is_openid and proof is None and self._enc is not None else None
             self._disabled_account = None
             if proof is None:
                 self._enc_after_login(password)
@@ -301,6 +302,7 @@ class UserMixin:
                     raise SkapiError(err.message or "Failed to authenticate user.", err.code, err) from None
                 self._adopt_session(srp_username, session)
                 self._openid_password_user = srp_username if openid_password else None
+                self._openid_password = password if openid_password and self._enc is not None else None
                 self._enc_after_login(password)
                 return self.user
             raise SkapiError("User's signup confirmation is required.", "SIGNUP_CONFIRMATION_NEEDED")
@@ -372,6 +374,7 @@ class UserMixin:
         self._pending_mfa = None
         self._adopt_session(pending["username"], session)
         self._openid_password_user = pending["username"] if pending.get("openid_password") else None
+        self._openid_password = pending.get("password") if pending.get("openid_password") and self._enc is not None else None
         self._disabled_account = None
         self._enc_after_login(pending.get("password"))
         return self.user
@@ -429,6 +432,7 @@ class UserMixin:
         username = payload.get("cognito:username")
         self._adopt_session(username, session)
         self._openid_password_user = None
+        self._openid_password = None
         self._user_pool().cache_tokens(username, session)
         return self.user
 
@@ -717,7 +721,12 @@ class UserMixin:
         then reset_password(); the code goes to the account's verified e-mail) and keep using OpenID
         sign-in. SDK 2.7.0 and older cannot sign in with OpenID on such an account.
         With record encryption on, the previous password sign-in is kept (the encryption keys are
-        tied to that password). An account with an authenticator app also keeps it: raises
+        tied to that password). When that password does not open the keyring (a password account
+        merged with OpenID, the OpenID logger set up again, or the server's key changed), the sign-in
+        succeeds with encryption
+        locked: unlock it once with unlock_encryption_with_recovery_code(code) (or, after a merge,
+        unlock_encryption(old password)), and every later OpenID sign-in opens it again by itself.
+        An account with an authenticator app also keeps it: raises
         'MFA_REQUIRED' as login() does, then call verify_mfa(code). An account with both a password
         of its own and an authenticator app raises 'INVALID_REQUEST': sign in with the password.
         Raises SkapiError code 'ACCOUNT_EXISTS' ("The account already exists.") when the account
