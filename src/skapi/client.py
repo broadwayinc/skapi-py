@@ -74,6 +74,9 @@ class Skapi(EncryptionMixin, DatabaseMixin, UserMixin, SocialMixin, ForwardMixin
         # the Cognito username open_id_login() signed in with the password the server handed the SDK
         # (the app never saw it), or None for any other sign-in
         self._openid_password_user: Optional[str] = None
+        # the Cognito username of any open_id_login() sign-in (password or proof), or None: such a
+        # session has no password the app knows, so disable_mfa() takes a code from it
+        self._openid_user: Optional[str] = None
         # that password, kept in memory for that session only (encryption on): an unlock by recovery
         # code or old password also wraps the keyring under it, so the next OpenID sign-in opens it.
         # Never stored or sent; cleared with the session and by any other sign-in.
@@ -217,6 +220,7 @@ class Skapi(EncryptionMixin, DatabaseMixin, UserMixin, SocialMixin, ForwardMixin
             self._session = None
             self._cognito_username = None
             self._openid_password_user = None
+            self._openid_user = None
             self._openid_password = None
             self._user = None
             self._sign_outs += 1  # a refresh still running from before this point is not adopted

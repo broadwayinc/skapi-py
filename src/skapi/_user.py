@@ -170,6 +170,17 @@ def _mfa_code(v) -> str:
     return code
 
 
+def _mfa_code_error(err: CognitoError) -> SkapiError:
+    """A refused authenticator code (VerifySoftwareToken), as skapi-js maps it."""
+    if err.code in ("EnableSoftwareTokenMFAException", "CodeMismatchException"):
+        return SkapiError("Incorrect authenticator code.", "INVALID_CODE", err)
+    if err.code == "ExpiredCodeException":
+        return SkapiError("This authenticator code was already used. Wait for the next code.", "INVALID_CODE", err)
+    if err.code in ("TooManyRequestsException", "LimitExceededException", "TooManyFailedAttemptsException"):
+        return SkapiError("Too many attempts. Please try again later.", "REQUEST_EXCEED", err)
+    return _parsed_cognito_error(err)
+
+
 def _parsed_cognito_error(err: Any) -> SkapiError:
     """'#CODE: text' messages from the pool's triggers carry their own code."""
     code = (getattr(err, "code", None) or "ERROR").strip() if isinstance(getattr(err, "code", None), str) else "ERROR"
@@ -197,18 +208,20 @@ class UserMixin:
         if not self._signed_in():
             raise SkapiError("User login is required.", "INVALID_REQUEST")
 
-    def _verify_current_password(self, password: str) -> None:
+    def _verify_current_password(self, password: str) -> bool:
         """
         Raises unless `password` is the signed-in account's current password: an SRP check for the
         account's own username. The session is left as it is and the check's tokens are dropped.
-        A session open_id_login() signed in with the password the server handed the SDK is not
-        checked: the app never saw that password, so it cannot give it here.
+        Returns True when the password was checked. Returns False, with no check, for a session
+        open_id_login() signed in (either way): the app never saw that account's password, so it
+        cannot give it here.
         """
         username = self._cognito_username
-        if not username or self._openid_password_user == username:
-            return
+        if not username or self._openid_password_user == username or getattr(self, "_openid_user", None) == username:
+            return False
         try:
             self._user_pool().verify_password(username, password)
+            return True
         except CognitoError as err:
             if err.code == "NotAuthorizedException" and "User is disabled." not in (err.message or ""):
                 raise SkapiError("The password is not this account's current password.", "INCORRECT_USERNAME_OR_PASSWORD", err) from None
@@ -240,6 +253,7 @@ class UserMixin:
             else:
                 srp_username, session = pool.authenticate(username, password)
             self._adopt_session(srp_username, session)
+            self._openid_user = srp_username if is_openid else None
             self._openid_password_user = srp_username if is_openid and proof is None else None
             self._openid_password = password if is_openid and proof is None and self._enc is not None else None
             self._disabled_account = None
@@ -250,7 +264,7 @@ class UserMixin:
             if proof is not None and ch.name not in ("SOFTWARE_TOKEN_MFA", "SELECT_MFA_TYPE", "SMS_MFA", "MFA_SETUP"):
                 # accounts that still need a password set are given the password path by the server
                 raise SkapiError(openid_refused, "INVALID_REQUEST") from None
-            return self._handle_challenge(ch, username, password, is_openid and proof is None)
+            return self._handle_challenge(ch, username, password, is_openid and proof is None, openid=is_openid)
         except CognitoError as err:
             code, message = err.code, err.message or ""
             if code == "NotAuthorizedException":
@@ -279,8 +293,10 @@ class UserMixin:
                 self._request_signup_confirmation = username
             raise parsed from None
 
-    def _handle_challenge(self, ch: Challenge, username: str, password: str, openid_password: bool = False) -> Dict[str, Any]:
-        """openid_password: the password is the one open_id_login() was handed by the server."""
+    def _handle_challenge(self, ch: Challenge, username: str, password: str, openid_password: bool = False,
+                          openid: bool = False) -> Dict[str, Any]:
+        """openid_password: the password is the one open_id_login() was handed by the server.
+        openid: the sign-in is open_id_login()'s (either way)."""
         pool = self._user_pool()
         srp_username = ch.parameters.get("USER_ID_FOR_SRP") or username
         if ch.name == "NEW_PASSWORD_REQUIRED":
@@ -297,10 +313,11 @@ class UserMixin:
                 try:
                     session = pool.complete_new_password(srp_username, password, ch.session)
                 except Challenge as nxt:
-                    return self._handle_challenge(nxt, username, password, openid_password)
+                    return self._handle_challenge(nxt, username, password, openid_password, openid)
                 except CognitoError as err:
                     raise SkapiError(err.message or "Failed to authenticate user.", err.code, err) from None
                 self._adopt_session(srp_username, session)
+                self._openid_user = srp_username if openid else None
                 self._openid_password_user = srp_username if openid_password else None
                 self._openid_password = password if openid_password and self._enc is not None else None
                 self._enc_after_login(password)
@@ -308,11 +325,11 @@ class UserMixin:
             raise SkapiError("User's signup confirmation is required.", "SIGNUP_CONFIRMATION_NEEDED")
         if ch.name == "SOFTWARE_TOKEN_MFA":
             # the password stays in memory only until verify_mfa, to open the encryption keyring
-            self._pending_mfa = {"username": srp_username, "session": ch.session, "password": password, "openid_password": openid_password}
+            self._pending_mfa = {"username": srp_username, "session": ch.session, "password": password, "openid_password": openid_password, "openid": openid}
             raise SkapiError("A code from the authenticator app is required to sign in. Call verify_mfa() with the code.", "MFA_REQUIRED")
         if ch.name == "SELECT_MFA_TYPE":
             nxt = pool.select_mfa_type(srp_username, "SOFTWARE_TOKEN_MFA", ch.session)
-            return self._handle_challenge(nxt, username, password, openid_password)
+            return self._handle_challenge(nxt, username, password, openid_password, openid)
         if ch.name == "SMS_MFA":
             raise SkapiError("Sign-in codes by SMS are not supported.", "INVALID_REQUEST")
         if ch.name == "MFA_SETUP":
@@ -373,6 +390,7 @@ class UserMixin:
             raise _parsed_cognito_error(err) from None
         self._pending_mfa = None
         self._adopt_session(pending["username"], session)
+        self._openid_user = pending["username"] if pending.get("openid") else None
         self._openid_password_user = pending["username"] if pending.get("openid_password") else None
         self._openid_password = pending.get("password") if pending.get("openid_password") and self._enc is not None else None
         self._disabled_account = None
@@ -431,6 +449,7 @@ class UserMixin:
         session = Session(id_token, access_token, refresh_token)
         username = payload.get("cognito:username")
         self._adopt_session(username, session)
+        self._openid_user = None
         self._openid_password_user = None
         self._openid_password = None
         self._user_pool().cache_tokens(username, session)
@@ -853,27 +872,90 @@ class UserMixin:
         uri = f"otpauth://totp/{label}?secret={secret}" + (f"&issuer={enc(issuer)}" if issuer else "") + "&algorithm=SHA1&digits=6&period=30"
         return {"secret": secret, "uri": uri}
 
-    def enable_mfa(self, code: str) -> str:
+    def enable_mfa(self, code: str, password: Optional[str] = None) -> str:
+        """
+        Checks a code from the authenticator app and turns two-step login on.
+
+        password (optional): the account's password. When given while MFA is off, every other
+        session of the account is signed out (Cognito GlobalSignOut, which revokes every refresh
+        token, this one's too) and this object signs in again with the password before MFA is
+        turned on, so it stays signed in as the same user. A wrong password raises
+        'INCORRECT_USERNAME_OR_PASSWORD' and nothing changes. A session signed in with
+        open_id_login() has no password the app knows: a password there raises 'INVALID_REQUEST'.
+        An account that has MFA on already signs nothing out.
+        """
         code = _mfa_code(code)
+        if password is not None and not isinstance(password, str):
+            _string("password")(password)
         token = self._mfa_user("turn on MFA")
+        username = self._cognito_username
+        # signing the other sessions out takes a sign-in again without a code, so only while MFA is off
+        sign_out_others = bool(password) and not self.get_mfa_status()["enabled"]
+        if password and not self._verify_current_password(password):
+            raise SkapiError('This session was signed in with an OpenID provider and has no password to check. '
+                             'Turn on MFA without "password".', "INVALID_REQUEST")
         try:
             self._user_pool().call("VerifySoftwareToken", token, UserCode=code)
         except CognitoError as err:
             if err.code == "SoftwareTokenMFANotFoundException" or (err.code == "InvalidParameterException" and re.search(r"software token", err.message or "", re.I)):
                 raise SkapiError("Call setup_mfa() first.", "INVALID_REQUEST", err) from None
-            if err.code in ("EnableSoftwareTokenMFAException", "CodeMismatchException"):
-                raise SkapiError("Incorrect authenticator code.", "INVALID_CODE", err) from None
-            if err.code in ("TooManyRequestsException", "LimitExceededException"):
-                raise SkapiError("Too many attempts. Please try again later.", "REQUEST_EXCEED", err) from None
-            raise _parsed_cognito_error(err) from None
+            raise _mfa_code_error(err) from None
+        if sign_out_others:
+            # every refresh token of the account is revoked, this session's too
+            try:
+                self._user_pool().call("GlobalSignOut", token)
+            except CognitoError as err:
+                raise _parsed_cognito_error(err) from None
+            # this object signs in again before MFA is on, so no code is asked for
+            try:
+                self._authenticate(username, password, raw=True)
+            except Exception as err:
+                self._clear_session()
+                raise SkapiError("Every session was signed out, but this one could not sign in again. "
+                                 "MFA is still off: sign in and turn it on again.", "INVALID_REQUEST", err) from None
+            token = self._mfa_user("turn on MFA")
         try:
             self._user_pool().call("SetUserMFAPreference", token, SoftwareTokenMfaSettings={"Enabled": True, "PreferredMfa": True})
         except CognitoError as err:
             raise _parsed_cognito_error(err) from None
         return "SUCCESS: MFA has been enabled."
 
-    def disable_mfa(self) -> str:
+    def disable_mfa(self, code: Optional[str] = None, password: Optional[str] = None) -> str:
+        """
+        Turns the account's authenticator app MFA off. Proof is required: a current code from the
+        authenticator app (`code`), or the account's password (`password`). A signed-in session alone
+        is not enough, so an unattended device cannot switch the second step off.
+
+        - code: checked by Cognito against the app the account set up (VerifySoftwareToken). A wrong
+          code raises 'INVALID_CODE' and MFA stays on.
+        - password: checked by a throwaway SRP sign-in; the current session is not touched. A wrong
+          password raises 'INCORRECT_USERNAME_OR_PASSWORD' and MFA stays on. A session signed in with
+          open_id_login() has no password the app knows: it gives a code instead (a password raises
+          'INVALID_REQUEST').
+
+        When both are given the code is used. An account that has MFA off already returns
+        'SUCCESS: MFA has been disabled.' with no check.
+        """
+        if password is not None and not isinstance(password, str):
+            _string("password")(password)
+        has_code = code is not None and str(code) != ""
+        has_password = isinstance(password, str) and password != ""
+        if not has_code and not has_password:
+            raise _p('A current code from the authenticator app ("code") or the account password ("password") is required to turn off MFA.')
+        code = _mfa_code(code) if has_code else ""
         token = self._mfa_user("turn off MFA")
+        if not self.get_mfa_status()["enabled"]:
+            return "SUCCESS: MFA has been disabled."
+        if has_code:
+            try:
+                answer = self._user_pool().call("VerifySoftwareToken", token, UserCode=code)
+            except CognitoError as err:
+                raise _mfa_code_error(err) from None
+            if (answer or {}).get("Status") != "SUCCESS":
+                raise SkapiError("Incorrect authenticator code.", "INVALID_CODE")
+        elif not self._verify_current_password(password):
+            raise SkapiError("This session was signed in with an OpenID provider and has no password to check. "
+                             "Give a current code from the authenticator app instead.", "INVALID_REQUEST")
         try:
             self._user_pool().call("SetUserMFAPreference", token, SoftwareTokenMfaSettings={"Enabled": False, "PreferredMfa": False})
         except CognitoError as err:
