@@ -366,11 +366,6 @@ class DatabaseMixin:
         u = self.user
         return bool(u and u.get("service") == self.service and u.get("owner") == "skapi")
 
-    def _require_login_gate(self, method: str):
-        conn = self._ensure_connection()
-        if not self._signed_in() and (conn or {}).get("opt", {}).get("require_login") is True:
-            raise SkapiError(f'This project requires users to sign in before reading its database, so "{method}" is not available to a signed-out visitor.', "REQUIRE_LOGIN")
-
     # ---- query builder ----------------------------------------------------------------------
 
     def _build_query(self, query: Optional[dict], is_delete: bool):
@@ -509,7 +504,6 @@ class DatabaseMixin:
 
     def get_records(self, query: Optional[dict] = None, fetch_options: Optional[dict] = None) -> dict:
         """Records by id, unique id, table, index, tag or reference. See the docs for the query keys."""
-        self._require_login_gate("get_records")
         q, ref_id = self._build_query(query, False)
         signed_in = self._signed_in()
         result = self._call("get-records", q, auth=signed_in, method="POST" if signed_in else "GET", fetch_options=fetch_options)
