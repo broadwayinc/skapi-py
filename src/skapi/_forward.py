@@ -8,8 +8,9 @@ on_stream(text, seq) callback as it arrives.
 
 A poll ends only on the server's own answer (2.7.0): a read that fails on the way (no network, no
 answer in time, rate limited, a server fault, no token) is tried again, waiting longer each time.
-A request sent with notify=True is read at once when a status frame names it, and only as a
-heartbeat while frames are arriving (_request_status.py).
+A request sent with notify (on by default for a signed-in user's queued request since 2.9.6) is read
+at once when a status frame names it, and only as a heartbeat while frames are arriving
+(_request_status.py).
 """
 
 from __future__ import annotations
@@ -287,7 +288,8 @@ class ForwardMixin:
         skapiHeaders, queue, expires, stream, poll (milliseconds between checks, 1000 or more; 0 does not poll), multipart,
         cref (your own reference for this request: 1 to 64 letters, digits, "_" or "-"; stored on it and
         handed back by the reply and every read), notify (status push for a queued request of a
-        signed-in user: its poll reads it when a status frame names it, see on_request_status).
+        signed-in user: its poll reads it when a status frame names it, see on_request_status; on by
+        default since 2.9.6, False turns it off).
 
         Without queue/poll/stream: returns the API's answer. With poll or stream: waits for the
         answer and returns it, handing streamed text to on_stream(text, seq) as it arrives. With a
@@ -349,6 +351,12 @@ class ForwardMixin:
         signed_in = self._signed_in()
         if (latency or params.get("stream")) and not params.get("queue"):
             params["queue"] = f"{(self._user or {}).get('user_id') or 'anonymous'}-" + "".join(random.choice(string.ascii_letters + string.digits) for _ in range(6))
+        # Status push is on by default (2.9.6) for a queued request of a signed-in user: the caller
+        # named a queue, or poll or stream made one above. An explicit notify (True or False) is sent
+        # as given. With no user there is no connection to push to, so nothing is added. Only
+        # "notify": true in the server's reply slows the poll down.
+        if "notify" not in params and signed_in and params.get("queue"):
+            params["notify"] = True
 
         body: Dict[str, Any] = {}
         url = params.get("url")
