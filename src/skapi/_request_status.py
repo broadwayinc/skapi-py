@@ -61,7 +61,7 @@ class StatusPush:
         self.frame_seen = False  # a frame arrived on the current connection since it opened
         self.opened = None  # the _Realtime this module opened, and so may close
         self.listeners: List[Callable[[Dict[str, Any]], None]] = []
-        self.wakers: Dict[str, List[Callable[[], None]]] = {}
+        self.wakers: Dict[str, List[Callable[[str], None]]] = {}
         self.linger: Optional[threading.Timer] = None
         self.retry: Optional[threading.Timer] = None
         self.attaching = False
@@ -79,8 +79,8 @@ class StatusPush:
 
     # ---- wakers and listeners ----------------------------------------------------------------------
 
-    def add_waker(self, request_id: str, wake: Callable[[], None]) -> Callable[[], None]:
-        """Run `wake` whenever a frame names this request. Returns the unregister."""
+    def add_waker(self, request_id: str, wake: Callable[[str], None]) -> Callable[[], None]:
+        """Run `wake` with the new status whenever a frame names this request. Returns the unregister."""
         key = short_request_id(request_id)
         with self.lock:
             self.wakers.setdefault(key, []).append(wake)
@@ -162,7 +162,7 @@ class StatusPush:
                 wakers = list(self.wakers.get(e["id"], ()))
             for wake in wakers:
                 try:
-                    wake()
+                    wake(e["s"])
                 except Exception as err:
                     warnings.warn(f"request status waker raised {err!r}", RuntimeWarning, stacklevel=2)
             self.emit(event)

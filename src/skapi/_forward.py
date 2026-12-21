@@ -518,7 +518,17 @@ class ForwardMixin:
         push = self._status_push() if notify else None
         wake = threading.Event()
         unhold = push.hold() if push else None
-        unwake = push.add_waker(full_id, wake.set) if push else None
+        # Set once the server said this request is over (a status frame, or a read). From then on it
+        # is read at the normal interval until the result is in hand: no frame will follow, so a read
+        # that still found it running must not wait a heartbeat (skapi-js 2.9.7).
+        over = threading.Event()
+
+        def on_status(status: str) -> None:
+            if status not in ("pending", "running"):
+                over.set()
+            wake.set()
+
+        unwake = push.add_waker(full_id, on_status) if push else None
         state = {"failures": 0, "refresh_tried": False}
         last_poll: List[Optional[float]] = [None]
 
@@ -527,7 +537,7 @@ class ForwardMixin:
             start = time.monotonic()
             while True:
                 target = start + ms / 1000
-                if push is not None and last_poll[0] is not None and push.warm():
+                if push is not None and not over.is_set() and last_poll[0] is not None and push.warm():
                     target = max(target, last_poll[0] + STATUS_PUSH_IDLE_POLL_MS / 1000)
                 left = target - time.monotonic()
                 if left <= 0:
@@ -573,8 +583,14 @@ class ForwardMixin:
                     stalled = 0
                     pause(latency)
                     continue
-                stalled = stalled + 1 if more else 0
-                if more and stalled < STREAM_DEGRADED_RETRIES:
+                over.set()
+                # A read that ends before the stream's last seq (final_seq, when the server sends one):
+                # chunk reads can lag the writes by a moment. A few more ticks, as for "more".
+                last = result.get("final_seq") if envelope else None
+                short = (on_stream is not None and envelope and result.get("status") == "resolved"
+                         and isinstance(last, int) and not isinstance(last, bool) and cursor < last)
+                stalled = stalled + 1 if more or short else 0
+                if (more or short) and stalled < STREAM_DEGRADED_RETRIES:
                     pause(latency)
                     continue
                 return result
