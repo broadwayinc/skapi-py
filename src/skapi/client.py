@@ -17,6 +17,7 @@ from ._request_status import RequestStatusMixin
 from ._encryption import EncryptionMixin, EncState, parse_option as parse_encryption_option, _lib as ensure_crypto_available
 from ._http import Requester
 from ._project import decode_project_id, format_project_id, is_project_id
+from ._unique_ids import UniqueIdCache
 from ._user import UserMixin, parse_user_attributes
 from .errors import SkapiError
 
@@ -105,7 +106,7 @@ class Skapi(EncryptionMixin, DatabaseMixin, UserMixin, SocialMixin, ForwardMixin
 
         # per-instance state, as in skapi-js
         self._private_access_key: Dict[str, str] = {}
-        self._my_unique_ids: Dict[str, Dict[str, str]] = {}
+        self._my_unique_ids = UniqueIdCache()
         self._handed_out_file_urls: Dict[str, str] = {}  # get_file url given out -> the stored file url
         self._pending_mfa = None
         self._request_signup_confirmation: Optional[str] = None

@@ -18,6 +18,7 @@ from urllib.parse import quote, urlsplit
 
 from .errors import SkapiError
 from ._encryption import parse_file_marker
+from ._unique_ids import UniqueIdCache
 
 BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 NUMBER_SHIFT = 4503599627370496  # 2^52: number index values are stored shifted by this
@@ -314,17 +315,14 @@ class DatabaseMixin:
 
     # caches, created by Skapi.__init__
     _private_access_key: Dict[str, str]
-    _my_unique_ids: Dict[str, Dict[str, str]]
+    _my_unique_ids: UniqueIdCache
 
     def _scope(self, service=None, owner=None) -> str:
         return f"{service or self.service}/{owner or self.owner}"
 
     def _forget_unique_ids_of(self, scope: str, record_ids) -> None:
         """Drops every remembered unique_id that points at one of these records (renamed or deleted)."""
-        known = self._my_unique_ids.get(scope)
-        if known:
-            for uid in [u for u, rid in known.items() if rid in record_ids]:
-                del known[uid]
+        self._my_unique_ids.forget_records(scope, record_ids)
 
     def _remember_unique_id(self, scope: str, record: dict) -> None:
         """After a write: the record's current unique_id, and none of its earlier ones."""
@@ -333,7 +331,7 @@ class DatabaseMixin:
             return
         self._forget_unique_ids_of(scope, (rid,))
         if record.get("unique_id"):
-            self._my_unique_ids.setdefault(scope, {})[record["unique_id"]] = rid
+            self._my_unique_ids.set(scope, record["unique_id"], rid)
 
     def _remember_handed_out_url(self, handed_out: str, requested: str) -> None:
         """
@@ -382,7 +380,7 @@ class DatabaseMixin:
             if isinstance(single, list):
                 if "unique_id" in query:
                     for uid in single:
-                        self._my_unique_ids.get(scope, {}).pop(uid, None)
+                        self._my_unique_ids.remove(scope, uid)
                 elif is_delete:
                     self._forget_unique_ids_of(scope, set(single))
                 return query, ""
@@ -390,9 +388,9 @@ class DatabaseMixin:
             cached_key = self._cached_private_key(single)
             if cached_key:
                 query["private_key"] = cached_key
-            cached = self._my_unique_ids.get(scope, {}).get(single)
+            cached = self._my_unique_ids.get(scope, single)
             if is_delete:
-                self._my_unique_ids.get(scope, {}).pop(single, None)
+                self._my_unique_ids.remove(scope, single)
                 if "record_id" in query:
                     self._forget_unique_ids_of(scope, (single,))
             elif cached:
@@ -659,7 +657,7 @@ class DatabaseMixin:
 
         if "record_id" in c and c["record_id"] is not None:
             rid = c["record_id"]
-            cached = self._my_unique_ids.get(scope, {}).get(rid) if isinstance(rid, str) else None
+            cached = self._my_unique_ids.get(scope, rid)
             out["record_id"] = cached or validate_string(rid, "record_id", max_length=0)
         if "unique_id" in c:
             if c["unique_id"] is not None and not isinstance(c["unique_id"], str):
@@ -737,7 +735,7 @@ class DatabaseMixin:
             elif not ref:
                 pass
             elif isinstance(ref, str):
-                out["reference"] = self._my_unique_ids.get(scope, {}).get(ref) or ref
+                out["reference"] = self._my_unique_ids.get(scope, ref) or ref
                 is_reference_post = out["reference"]
             elif isinstance(ref, dict):
                 nr = dict(ref)

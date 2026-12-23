@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.p
 
 from skapi import SkapiError  # noqa: E402
 from skapi._database import DatabaseMixin  # noqa: E402
+from skapi._unique_ids import UniqueIdCache  # noqa: E402
 
 
 class _Client(DatabaseMixin):
@@ -22,7 +23,7 @@ class _Client(DatabaseMixin):
     _enc = None
 
     def __init__(self, signed_in=True):
-        self._my_unique_ids = {}
+        self._my_unique_ids = UniqueIdCache()
         self._is_signed_in = signed_in
 
     def _signed_in(self):
