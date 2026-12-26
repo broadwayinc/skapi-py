@@ -300,7 +300,7 @@ class Requester:
             body = data
 
         # paging: a query asked again with fetchMore continues from the last startKey it got
-        history_key = None
+        series = None  # the places of the list this request reads for
         if isinstance(body, dict):
             start_key = body.get("startKey")
             if start_key:
@@ -316,12 +316,17 @@ class Requester:
             history_key = _md5(fingerprint + "/" + js_json(_sorted_keys(params_for_key)))
             history = self._start_key_history.setdefault(dest, {})
             if not fetch_more:
-                history.pop(history_key, None)
+                # A new list: it replaces the one before it now, not when its first page arrives, so
+                # a page still on its way to the old list cannot leave its place in the new one.
+                # One that was only asked for so far is shared: its first page answers both.
+                if history.get(history_key) != []:
+                    history[history_key] = []
             elif history.get(history_key):
                 last = history[history_key][-1]
                 if last == "end":
                     return {"list": [], "startKey": "end", "endOfList": True, "startKeyHistory": list(history[history_key])}
                 body["startKey"] = json.loads(last)
+            series = history.setdefault(history_key, [])
 
         headers = {"Accept": "*/*"}
         if content_type:
@@ -355,13 +360,15 @@ class Requester:
 
         result = self._send(url, method, headers, payload, raw)
 
-        if history_key is not None and isinstance(result, dict) and result.get("startKey") \
+        if series is not None and isinstance(result, dict) and result.get("startKey") \
                 and (keep_paging is None or keep_paging()):
-            seen = self._start_key_history.setdefault(dest, {}).setdefault(history_key, [])
             entry = "end" if result["startKey"] == "end" else js_json(result["startKey"])
-            if entry not in seen:
-                seen.append(entry)
-            result = dict({"startKeyHistory": list(seen)}, **result)
+            if entry not in series:
+                # A list started over since has a series of its own: this place is not written there.
+                series.append(entry)
+            result = dict({"startKeyHistory": list(series)}, **result)
+        elif series == [] and self._start_key_history.get(dest, {}).get(history_key) is series:
+            self._start_key_history[dest].pop(history_key, None)  # no list: a post, a single answer
         return result
 
     def _send(self, url: str, method: str, headers: Dict[str, str], payload: Optional[bytes], raw: bool = False) -> Any:
