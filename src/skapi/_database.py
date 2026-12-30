@@ -309,6 +309,12 @@ def undo_url_path_encoding(url: str) -> str:
     return re.sub(r"(?:%[0-9A-F]{2})+", run, url)
 
 
+def _group_counts(item: dict) -> dict:
+    """The counts per access group, "grp_<two digits>" and "grp_pv" (private) in the answer."""
+    names = {"pv": "private", "00": "public", "01": "authorized", "99": "admin"}
+    return {f"number_of_records_in_access_group_{names.get(k[4:], k[4:])}": v for k, v in item.items() if k.startswith("grp_")}
+
+
 class DatabaseMixin:
     """Mixed into Skapi. Needs: _call(path, data, auth=, method=, fetch_options=, ...), _signed_in(),
     _fresh_id_token(), user, service, owner, _ensure_connection(), _requester."""
@@ -545,12 +551,11 @@ class DatabaseMixin:
             p["condition"] = _condition(query["condition"], CONDITIONS_NE)
         p.update({k: query[k] for k in ("service", "owner") if k in query})
         res = self._call("get-table", p, auth=self._signed_in(), fetch_options=fetch_options)
-        names = {"pv": "private", "00": "public", "01": "authorized", "99": "admin"}
         for item in res.get("list", []) if isinstance(res, dict) else []:
-            for k in list(item.keys()):
-                if k.startswith("grp_"):
-                    x = k[4:]
-                    item[f"number_of_records_in_access_group_{names.get(x, x)}"] = item.pop(k)
+            groups = _group_counts(item)
+            for k in [k for k in item if k.startswith("grp_")]:
+                del item[k]
+            item.update(groups)
             for old, new in (("cnt_rec", "number_of_records"), ("tbl", "table"), ("srvc", "service")):
                 if old in item:
                     item[new] = item.pop(old)
@@ -573,8 +578,10 @@ class DatabaseMixin:
             out = []
             for item in res["list"]:
                 parts = item.get("tag", "").split("/")
+                groups = _group_counts(item)
                 out.append({"table": decode_delimiters(parts[1] if len(parts) > 1 else ""), "tag": decode_delimiters(parts[0]),
-                            "number_of_records": item.get("cnt_rec")})
+                            # a backend without counts per access group sends the total only
+                            "number_of_records": sum(groups.values()) if groups else item.get("cnt_rec"), **groups})
             res["list"] = out
         return res
 
