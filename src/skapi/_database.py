@@ -588,10 +588,11 @@ class DatabaseMixin:
             res["list"] = out
         return res
 
-    def get_indexes(self, query: dict, fetch_options: Optional[dict] = None) -> dict:
-        if not (query or {}).get("table"):
-            raise _err('"table" is required.')
-        p: Dict[str, Any] = {"table": table_name(query["table"], "table", allow_empty=True)}
+    def get_indexes(self, query: Optional[dict] = None, fetch_options: Optional[dict] = None) -> dict:
+        query = query or {}
+        p: Dict[str, Any] = {}
+        if query.get("table"):   # without one: the indexes of every table
+            p["table"] = table_name(query["table"], "table", allow_empty=True)
         if "index" in query:
             p["index"] = index_name(query["index"], "index.name")
         if "order" in query:
