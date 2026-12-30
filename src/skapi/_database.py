@@ -311,8 +311,11 @@ def undo_url_path_encoding(url: str) -> str:
 
 def _group_counts(item: dict) -> dict:
     """The counts per access group, "grp_<two digits>" and "grp_pv" (private) in the answer."""
-    names = {"pv": "private", "00": "public", "01": "authorized", "99": "admin"}
-    return {f"number_of_records_in_access_group_{names.get(k[4:], k[4:])}": v for k, v in item.items() if k.startswith("grp_")}
+    return {f"number_of_records_in_access_group_{_group_name(k[4:])}": v for k, v in item.items() if k.startswith("grp_")}
+
+
+def _group_name(group: str) -> str:
+    return {"pv": "private", "00": "public", "01": "authorized", "99": "admin"}.get(group, group)
 
 
 class DatabaseMixin:
@@ -624,9 +627,12 @@ class DatabaseMixin:
                 parts = i.get("idx", "").split("/")
                 item = {"table": decode_delimiters(parts[1] if len(parts) > 1 else ""), "index": decode_delimiters(parts[2] if len(parts) > 2 else ""),
                         "number_of_records": i.get("cnt_rec")}
-                for k, v in rename.items():
-                    if k in i:
-                        item[v] = i[k]
+                item.update({v: i[k] for k, v in rename.items() if k in i})
+                if isinstance(i.get("grp"), dict):
+                    # the same numbers for each access group the caller may read
+                    item["access_groups"] = {
+                        _group_name(g): {"number_of_records": n.get("cnt_rec"), **{v: n[k] for k, v in rename.items() if k in n}}
+                        for g, n in i["grp"].items()}
                 out.append(item)
             res["list"] = out
         return res
