@@ -546,6 +546,8 @@ class DatabaseMixin:
         return result
 
     def get_tables(self, query: Optional[dict] = None, fetch_options: Optional[dict] = None) -> dict:
+        """The project's tables: record counts, size, and last_updated, when a record in the table was last
+        added, edited, moved to another access group or deleted (ms; missing when not since 2026-12-31)."""
         query = query or {}
         p: Dict[str, Any] = {}
         if "table" in query:
@@ -567,6 +569,8 @@ class DatabaseMixin:
         return res
 
     def get_tags(self, query: Optional[dict] = None, fetch_options: Optional[dict] = None) -> dict:
+        """The tags of a table, or of the project. Without table and tag: every tag, the most used first, or the
+        least used first with {"ascending": True} in fetch_options."""
         query = query or {}
         p: Dict[str, Any] = {}
         if "table" in query:
